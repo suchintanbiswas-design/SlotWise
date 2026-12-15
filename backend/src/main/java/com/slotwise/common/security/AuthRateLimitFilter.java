@@ -5,6 +5,7 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -38,6 +39,12 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
 
     private final ConcurrentHashMap<String, Deque<Long>> requestTimestamps = new ConcurrentHashMap<>();
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private ClientIpResolver clientIpResolver;
+
+    @Autowired(required = false)
+    public void setClientIpResolver(ClientIpResolver clientIpResolver) {
+        this.clientIpResolver = clientIpResolver;
+    }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) throws ServletException {
@@ -52,7 +59,8 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
             @NonNull FilterChain filterChain
     ) throws ServletException, IOException {
 
-        String clientIp = request.getRemoteAddr() != null ? request.getRemoteAddr() : "unknown";
+        String resolvedIp = clientIpResolver != null ? clientIpResolver.resolve(request) : resolveFallbackIp(request);
+        String clientIp = resolvedIp != null ? resolvedIp : "unknown";
         long now = System.currentTimeMillis();
         long windowMs = windowSeconds * 1000L;
 
@@ -92,5 +100,14 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
 
     public void reset() {
         requestTimestamps.clear();
+    }
+
+    private String resolveFallbackIp(HttpServletRequest request) {
+        String forwardedFor = request.getHeader("X-Forwarded-For");
+        if (forwardedFor != null && !forwardedFor.isBlank()) {
+            int commaIdx = forwardedFor.indexOf(',');
+            return (commaIdx >= 0 ? forwardedFor.substring(0, commaIdx) : forwardedFor).trim();
+        }
+        return request.getRemoteAddr();
     }
 }

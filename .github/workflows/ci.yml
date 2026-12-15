@@ -32,9 +32,27 @@ jobs:
         node-version: '20'
         cache: 'npm'
         cache-dependency-path: './frontend/package-lock.json'
-    - name: Install and Build
+    - name: Install Dependencies
       working-directory: ./frontend
-      run: |
-        npm ci
-        npm run build
+      run: npm ci
+    - name: Dependency Vulnerability Audit
+      working-directory: ./frontend
+      run: npm audit --audit-level=high
+    - name: Build
+      working-directory: ./frontend
+      run: npm run build
 
+  dependency-scan:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - name: Run Trivy Vulnerability Scanner
+      uses: aquasecurity/trivy-action@0.30.0
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        scanners: 'vuln'
+        severity: 'HIGH,CRITICAL'
+        ignore-unfixed: true
+        format: 'table'
+        exit-code: '0'
