@@ -4,6 +4,7 @@ import com.slotwise.auth.dto.AuthenticationResponse;
 import com.slotwise.auth.dto.LoginRequest;
 import com.slotwise.auth.dto.RegisterRequest;
 import com.slotwise.common.exception.AccountLockedException;
+import com.slotwise.common.security.InputSanitizer;
 import com.slotwise.common.security.JwtService;
 import com.slotwise.common.security.SecurityUser;
 import com.slotwise.user.entity.Role;
@@ -24,7 +25,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.ZonedDateTime;
-import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -39,6 +39,7 @@ public class AuthService {
     private final JwtService jwtService;
     private final AuthenticationManager authenticationManager;
     private final RefreshTokenService refreshTokenService;
+    private final InputSanitizer inputSanitizer;
 
     @Value("${application.security.lockout.max-attempts:5}")
     private int maxFailedAttempts;
@@ -48,7 +49,11 @@ public class AuthService {
 
     @Transactional
     public AuthenticationResponse register(RegisterRequest request) {
-        String normalizedEmail = normalizeEmail(request.email());
+        String normalizedEmail = inputSanitizer.sanitizeEmail(request.email());
+        String sanitizedFullName = inputSanitizer.sanitizePlainText(request.fullName());
+        if (sanitizedFullName == null || sanitizedFullName.length() < 2) {
+            throw new IllegalArgumentException("Full name must be at least 2 characters.");
+        }
 
         if (userRepository.findByEmail(normalizedEmail).isPresent()) {
             throw new IllegalArgumentException("Email is already registered.");
@@ -62,7 +67,7 @@ public class AuthService {
                 });
 
         User user = new User();
-        user.setFullName(request.fullName().trim());
+        user.setFullName(sanitizedFullName);
         user.setEmail(normalizedEmail);
         user.setPasswordHash(passwordEncoder.encode(request.password()));
         user.setAccountStatus("ACTIVE");
@@ -92,7 +97,7 @@ public class AuthService {
 
     @Transactional(noRollbackFor = { AuthenticationException.class, AccountLockedException.class })
     public AuthenticationResponse login(LoginRequest request) {
-        String normalizedEmail = normalizeEmail(request.email());
+        String normalizedEmail = inputSanitizer.sanitizeEmail(request.email());
         ZonedDateTime now = ZonedDateTime.now();
 
         User existingUser = userRepository.findByEmail(normalizedEmail).orElse(null);
@@ -154,13 +159,13 @@ public class AuthService {
     public void logout(String rawRefreshToken, String authorizationHeader, Authentication authentication) {
         User authenticatedUser = null;
         if (authentication != null && authentication.getName() != null) {
-            authenticatedUser = userRepository.findByEmail(normalizeEmail(authentication.getName())).orElse(null);
+            authenticatedUser = userRepository.findByEmail(inputSanitizer.sanitizeEmail(authentication.getName())).orElse(null);
         } else if (authorizationHeader != null && authorizationHeader.startsWith("Bearer ")) {
             String jwt = authorizationHeader.substring(7);
             try {
                 String email = jwtService.extractUsername(jwt);
                 if (email != null) {
-                    User candidate = userRepository.findByEmail(normalizeEmail(email)).orElse(null);
+                    User candidate = userRepository.findByEmail(inputSanitizer.sanitizeEmail(email)).orElse(null);
                     if (candidate != null && jwtService.isTokenValid(jwt, new SecurityUser(candidate))) {
                         authenticatedUser = candidate;
                     }
@@ -171,9 +176,5 @@ public class AuthService {
         }
 
         refreshTokenService.revokeUserTokens(rawRefreshToken, authenticatedUser);
-    }
-
-    private String normalizeEmail(String email) {
-        return email == null ? null : email.trim().toLowerCase(Locale.ROOT);
     }
 }

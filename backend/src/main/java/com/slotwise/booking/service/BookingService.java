@@ -8,6 +8,7 @@ import com.slotwise.common.exception.InvalidBookingException;
 import com.slotwise.common.exception.ResourceNotFoundException;
 import com.slotwise.common.exception.ResourceUnavailableException;
 import com.slotwise.common.security.BookingPolicyEvaluator;
+import com.slotwise.common.security.InputSanitizer;
 import com.slotwise.resource.entity.Resource;
 import com.slotwise.resource.repository.ResourceRepository;
 import com.slotwise.user.entity.User;
@@ -19,6 +20,7 @@ import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -31,6 +33,7 @@ public class BookingService {
     private final ResourceRepository resourceRepository;
     private final UserRepository userRepository;
     private final BookingPolicyEvaluator bookingPolicy;
+    private final InputSanitizer inputSanitizer;
 
     @Transactional
     public BookingResponse createBooking(BookingRequest request, String userEmail) {
@@ -46,12 +49,22 @@ public class BookingService {
 
         bookingPolicy.assertCanCreateBooking(user, resource);
 
+        Duration duration = Duration.between(request.startsAt(), request.endsAt());
+        if (resource.getMinDurationMinutes() != null
+                && duration.compareTo(Duration.ofMinutes(resource.getMinDurationMinutes())) < 0) {
+            throw new InvalidBookingException("Booking duration must be at least " + resource.getMinDurationMinutes() + " minutes.");
+        }
+        if (resource.getMaxDurationMinutes() != null
+                && duration.compareTo(Duration.ofMinutes(resource.getMaxDurationMinutes())) > 0) {
+            throw new InvalidBookingException("Booking duration must not exceed " + resource.getMaxDurationMinutes() + " minutes.");
+        }
+
         Booking booking = new Booking();
         booking.setUser(user);
         booking.setResource(resource);
         booking.setStartsAt(request.startsAt());
         booking.setEndsAt(request.endsAt());
-        booking.setPurpose(request.purpose());
+        booking.setPurpose(inputSanitizer.sanitizePlainText(request.purpose()));
 
         // Auto-confirm if no approval is required, otherwise set to REQUESTED
         booking.setStatus(resource.getApprovalRequired() ? "REQUESTED" : "CONFIRMED");
