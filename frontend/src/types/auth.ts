@@ -7,6 +7,8 @@ export interface User {
 
 export interface AuthResponse extends User {
     token: string;
+    refreshToken?: string;
+    expiresIn?: number;
 }
 
 export interface LoginRequest {
@@ -17,4 +19,3 @@ export interface LoginRequest {
 export interface RegisterRequest extends LoginRequest {
     fullName: string;
 }
-

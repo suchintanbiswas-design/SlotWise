@@ -8,6 +8,17 @@ public record AuthenticationResponse(
     UUID id,
     String email,
     String fullName,
-    Set<String> roles
-) {}
-
+    Set<String> roles,
+    String refreshToken,
+    long expiresIn
+) {
+    public AuthenticationResponse(
+        String token,
+        UUID id,
+        String email,
+        String fullName,
+        Set<String> roles
+    ) {
+        this(token, id, email, fullName, roles, null, 0L);
+    }
+}

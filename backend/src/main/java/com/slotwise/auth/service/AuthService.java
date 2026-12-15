@@ -3,24 +3,34 @@ package com.slotwise.auth.service;
 import com.slotwise.auth.dto.AuthenticationResponse;
 import com.slotwise.auth.dto.LoginRequest;
 import com.slotwise.auth.dto.RegisterRequest;
+import com.slotwise.common.exception.AccountLockedException;
 import com.slotwise.common.security.JwtService;
 import com.slotwise.common.security.SecurityUser;
 import com.slotwise.user.entity.Role;
 import com.slotwise.user.entity.User;
 import com.slotwise.user.repository.RoleRepository;
 import com.slotwise.user.repository.UserRepository;
+import io.jsonwebtoken.JwtException;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.ZonedDateTime;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class AuthService {
 
     private final UserRepository userRepository;
@@ -28,10 +38,19 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
     private final AuthenticationManager authenticationManager;
+    private final RefreshTokenService refreshTokenService;
+
+    @Value("${application.security.lockout.max-attempts:5}")
+    private int maxFailedAttempts;
+
+    @Value("${application.security.lockout.duration-minutes:15}")
+    private int lockoutDurationMinutes;
 
     @Transactional
     public AuthenticationResponse register(RegisterRequest request) {
-        if (userRepository.findByEmail(request.email()).isPresent()) {
+        String normalizedEmail = normalizeEmail(request.email());
+
+        if (userRepository.findByEmail(normalizedEmail).isPresent()) {
             throw new IllegalArgumentException("Email is already registered.");
         }
 
@@ -43,16 +62,19 @@ public class AuthService {
                 });
 
         User user = new User();
-        user.setFullName(request.fullName());
-        user.setEmail(request.email());
+        user.setFullName(request.fullName().trim());
+        user.setEmail(normalizedEmail);
         user.setPasswordHash(passwordEncoder.encode(request.password()));
         user.setAccountStatus("ACTIVE");
+        user.setFailedLoginAttempts(0);
+        user.setTokenVersion(0);
         user.setRoles(Set.of(studentRole));
 
         User savedUser = userRepository.save(user);
         SecurityUser securityUser = new SecurityUser(savedUser);
 
         String jwtToken = jwtService.generateToken(securityUser);
+        String refreshToken = refreshTokenService.createRefreshToken(savedUser);
         Set<String> roleNames = savedUser.getRoles().stream()
                 .map(Role::getName)
                 .collect(Collectors.toSet());
@@ -62,20 +84,56 @@ public class AuthService {
                 savedUser.getId(),
                 savedUser.getEmail(),
                 savedUser.getFullName(),
-                roleNames
+                roleNames,
+                refreshToken,
+                jwtService.getAccessExpirationSeconds()
         );
     }
 
+    @Transactional(noRollbackFor = { AuthenticationException.class, AccountLockedException.class })
     public AuthenticationResponse login(LoginRequest request) {
-        authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(request.email(), request.password())
-        );
+        String normalizedEmail = normalizeEmail(request.email());
+        ZonedDateTime now = ZonedDateTime.now();
 
-        User user = userRepository.findByEmail(request.email())
-                .orElseThrow(() -> new IllegalArgumentException("Invalid email or password."));
+        User existingUser = userRepository.findByEmail(normalizedEmail).orElse(null);
+        if (existingUser != null && existingUser.getLockedUntil() != null) {
+            if (existingUser.getLockedUntil().isAfter(now)) {
+                throw new AccountLockedException("Account is temporarily locked due to multiple failed login attempts. Please try again later.");
+            }
+            existingUser.setLockedUntil(null);
+            existingUser.setFailedLoginAttempts(0);
+            userRepository.saveAndFlush(existingUser);
+        }
+
+        try {
+            authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(normalizedEmail, request.password())
+            );
+        } catch (AuthenticationException ex) {
+            if (existingUser != null) {
+                int attempts = (existingUser.getFailedLoginAttempts() != null ? existingUser.getFailedLoginAttempts() : 0) + 1;
+                existingUser.setFailedLoginAttempts(attempts);
+                if (attempts >= maxFailedAttempts) {
+                    existingUser.setLockedUntil(now.plusMinutes(lockoutDurationMinutes));
+                    log.warn("Account temporarily locked for userId={} after {} failed login attempts", existingUser.getId(), attempts);
+                }
+                userRepository.saveAndFlush(existingUser);
+            }
+            throw new BadCredentialsException("Invalid email or password");
+        }
+
+        User user = existingUser != null ? existingUser : userRepository.findByEmail(normalizedEmail)
+                .orElseThrow(() -> new BadCredentialsException("Invalid email or password"));
+
+        if ((user.getFailedLoginAttempts() != null && user.getFailedLoginAttempts() != 0) || user.getLockedUntil() != null) {
+            user.setFailedLoginAttempts(0);
+            user.setLockedUntil(null);
+            user = userRepository.save(user);
+        }
 
         SecurityUser securityUser = new SecurityUser(user);
         String jwtToken = jwtService.generateToken(securityUser);
+        String refreshToken = refreshTokenService.createRefreshToken(user);
 
         Set<String> roleNames = user.getRoles().stream()
                 .map(Role::getName)
@@ -86,8 +144,36 @@ public class AuthService {
                 user.getId(),
                 user.getEmail(),
                 user.getFullName(),
-                roleNames
+                roleNames,
+                refreshToken,
+                jwtService.getAccessExpirationSeconds()
         );
     }
-}
 
+    @Transactional
+    public void logout(String rawRefreshToken, String authorizationHeader, Authentication authentication) {
+        User authenticatedUser = null;
+        if (authentication != null && authentication.getName() != null) {
+            authenticatedUser = userRepository.findByEmail(normalizeEmail(authentication.getName())).orElse(null);
+        } else if (authorizationHeader != null && authorizationHeader.startsWith("Bearer ")) {
+            String jwt = authorizationHeader.substring(7);
+            try {
+                String email = jwtService.extractUsername(jwt);
+                if (email != null) {
+                    User candidate = userRepository.findByEmail(normalizeEmail(email)).orElse(null);
+                    if (candidate != null && jwtService.isTokenValid(jwt, new SecurityUser(candidate))) {
+                        authenticatedUser = candidate;
+                    }
+                }
+            } catch (JwtException | IllegalArgumentException ex) {
+                log.warn("Ignoring invalid bearer token during logout ({})", ex.getClass().getSimpleName());
+            }
+        }
+
+        refreshTokenService.revokeUserTokens(rawRefreshToken, authenticatedUser);
+    }
+
+    private String normalizeEmail(String email) {
+        return email == null ? null : email.trim().toLowerCase(Locale.ROOT);
+    }
+}
