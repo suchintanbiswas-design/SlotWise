@@ -1,10 +1,18 @@
 package com.slotwise.common.exception;
 
+import com.slotwise.common.audit.AuditLogService;
+import com.slotwise.common.security.SecretRedactor;
+import jakarta.servlet.http.HttpServletRequest;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -12,9 +20,13 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import java.time.ZonedDateTime;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 @RestControllerAdvice
+@RequiredArgsConstructor
 public class GlobalExceptionHandler {
+
+    private final AuditLogService auditLogService;
 
     @ExceptionHandler(ResourceUnavailableException.class)
     public ResponseEntity<Map<String, Object>> handleResourceUnavailable(ResourceUnavailableException ex) {
@@ -47,7 +59,36 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(AccessDeniedException.class)
-    public ResponseEntity<Map<String, Object>> handleAccessDenied(AccessDeniedException ex) {
+    public ResponseEntity<Map<String, Object>> handleAccessDenied(
+            AccessDeniedException ex,
+            HttpServletRequest request) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        String actorEmail = null;
+        String actorRoles = null;
+        if (auth != null && auth.isAuthenticated() && !(auth instanceof AnonymousAuthenticationToken)) {
+            actorEmail = auth.getName();
+            actorRoles = auth.getAuthorities().stream()
+                    .map(GrantedAuthority::getAuthority)
+                    .map(role -> role.startsWith("ROLE_") ? role.substring(5) : role)
+                    .sorted()
+                    .collect(Collectors.joining(","));
+        }
+
+        String method = request != null ? request.getMethod() : "";
+        String requestUri = request != null ? request.getRequestURI() : null;
+        String clientIp = auditLogService.resolveClientIp(request);
+
+        auditLogService.record(
+                "ACCESS_DENIED",
+                actorEmail,
+                actorRoles,
+                "ENDPOINT",
+                requestUri,
+                "DENIED",
+                clientIp,
+                SecretRedactor.redact("Access denied on " + method + " " + requestUri + ": " + ex.getMessage())
+        );
+
         return buildErrorResponse(HttpStatus.FORBIDDEN, "Access denied");
     }
 

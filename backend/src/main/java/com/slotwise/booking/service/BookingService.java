@@ -4,6 +4,7 @@ import com.slotwise.booking.dto.BookingRequest;
 import com.slotwise.booking.dto.BookingResponse;
 import com.slotwise.booking.entity.Booking;
 import com.slotwise.booking.repository.BookingRepository;
+import com.slotwise.common.audit.AuditLogService;
 import com.slotwise.common.exception.InvalidBookingException;
 import com.slotwise.common.exception.ResourceNotFoundException;
 import com.slotwise.common.exception.ResourceUnavailableException;
@@ -34,6 +35,7 @@ public class BookingService {
     private final UserRepository userRepository;
     private final BookingPolicyEvaluator bookingPolicy;
     private final InputSanitizer inputSanitizer;
+    private final AuditLogService auditLogService;
 
     @Transactional
     public BookingResponse createBooking(BookingRequest request, String userEmail) {
@@ -73,9 +75,25 @@ public class BookingService {
             // MUST use saveAndFlush to force the immediate execution of the SQL INSERT.
             // If we only use save(), Hibernate delays execution until commit, bypassing this try-catch block.
             Booking savedBooking = bookingRepository.saveAndFlush(booking);
+            auditLogService.record(
+                    "BOOKING_CREATED",
+                    user,
+                    "BOOKING",
+                    savedBooking.getId().toString(),
+                    "SUCCESS",
+                    "resourceId=" + resource.getId() + ", status=" + savedBooking.getStatus()
+            );
             return mapToResponse(savedBooking);
         } catch (DataIntegrityViolationException | ConcurrencyFailureException e) {
             // Handles both the exclusion-constraint violation and a deadlock/lock failure under heavy concurrency
+            auditLogService.record(
+                    "BOOKING_CONFLICT",
+                    user,
+                    "RESOURCE",
+                    resource.getId().toString(),
+                    "DENIED",
+                    "Overlapping booking conflict on resourceId=" + resource.getId()
+            );
             throw new ResourceUnavailableException("The resource is already booked for the selected time slot.");
         }
     }
@@ -101,6 +119,14 @@ public class BookingService {
         bookingPolicy.assertCanCancelBooking(user, booking);
 
         booking.setStatus("CANCELLED");
+        auditLogService.record(
+                "BOOKING_CANCELLED",
+                user,
+                "BOOKING",
+                booking.getId().toString(),
+                "SUCCESS",
+                "resourceId=" + booking.getResource().getId()
+        );
         // No need for saveAndFlush here since a status update to CANCELLED
         // will safely drop it from the PostgreSQL exclusion constraint view.
         return mapToResponse(booking);
@@ -143,7 +169,16 @@ public class BookingService {
         booking.setDecidedAt(java.time.ZonedDateTime.now());
 
         // No saveAndFlush needed for double-booking here; REQUESTED already holds the GiST slot.
-        return mapToResponse(bookingRepository.save(booking));
+        Booking saved = bookingRepository.save(booking);
+        auditLogService.record(
+                "BOOKING_APPROVED",
+                admin,
+                "BOOKING",
+                saved.getId().toString(),
+                "SUCCESS",
+                "resourceId=" + saved.getResource().getId()
+        );
+        return mapToResponse(saved);
     }
 
     @Transactional
@@ -165,7 +200,16 @@ public class BookingService {
         booking.setDecidedAt(java.time.ZonedDateTime.now());
 
         // Rejecting releases the slot, allowing others to book it.
-        return mapToResponse(bookingRepository.save(booking));
+        Booking saved = bookingRepository.save(booking);
+        auditLogService.record(
+                "BOOKING_REJECTED",
+                admin,
+                "BOOKING",
+                saved.getId().toString(),
+                "SUCCESS",
+                "resourceId=" + saved.getResource().getId()
+        );
+        return mapToResponse(saved);
     }
 
     private BookingResponse mapToResponse(Booking booking) {

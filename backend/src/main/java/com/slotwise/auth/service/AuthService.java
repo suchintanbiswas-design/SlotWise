@@ -3,6 +3,7 @@ package com.slotwise.auth.service;
 import com.slotwise.auth.dto.AuthenticationResponse;
 import com.slotwise.auth.dto.LoginRequest;
 import com.slotwise.auth.dto.RegisterRequest;
+import com.slotwise.common.audit.AuditLogService;
 import com.slotwise.common.exception.AccountLockedException;
 import com.slotwise.common.security.InputSanitizer;
 import com.slotwise.common.security.JwtService;
@@ -25,6 +26,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.ZonedDateTime;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -40,6 +42,7 @@ public class AuthService {
     private final AuthenticationManager authenticationManager;
     private final RefreshTokenService refreshTokenService;
     private final InputSanitizer inputSanitizer;
+    private final AuditLogService auditLogService;
 
     @Value("${application.security.lockout.max-attempts:5}")
     private int maxFailedAttempts;
@@ -84,6 +87,15 @@ public class AuthService {
                 .map(Role::getName)
                 .collect(Collectors.toSet());
 
+        auditLogService.record(
+                "AUTH_REGISTER",
+                savedUser,
+                "USER",
+                savedUser.getId().toString(),
+                "SUCCESS",
+                "Registered user with STUDENT role"
+        );
+
         return new AuthenticationResponse(
                 jwtToken,
                 savedUser.getId(),
@@ -103,6 +115,14 @@ public class AuthService {
         User existingUser = userRepository.findByEmail(normalizedEmail).orElse(null);
         if (existingUser != null && existingUser.getLockedUntil() != null) {
             if (existingUser.getLockedUntil().isAfter(now)) {
+                auditLogService.record(
+                        "AUTH_ACCOUNT_LOCKED",
+                        existingUser,
+                        "USER",
+                        existingUser.getId().toString(),
+                        "DENIED",
+                        "Login attempted while account is locked"
+                );
                 throw new AccountLockedException("Account is temporarily locked due to multiple failed login attempts. Please try again later.");
             }
             existingUser.setLockedUntil(null);
@@ -118,11 +138,42 @@ public class AuthService {
             if (existingUser != null) {
                 int attempts = (existingUser.getFailedLoginAttempts() != null ? existingUser.getFailedLoginAttempts() : 0) + 1;
                 existingUser.setFailedLoginAttempts(attempts);
+                boolean lockedNow = false;
                 if (attempts >= maxFailedAttempts) {
                     existingUser.setLockedUntil(now.plusMinutes(lockoutDurationMinutes));
+                    lockedNow = true;
                     log.warn("Account temporarily locked for userId={} after {} failed login attempts", existingUser.getId(), attempts);
                 }
                 userRepository.saveAndFlush(existingUser);
+
+                auditLogService.record(
+                        "AUTH_LOGIN_FAILURE",
+                        existingUser,
+                        "USER",
+                        existingUser.getId().toString(),
+                        "FAILURE",
+                        "Invalid credentials (attempt " + attempts + ")"
+                );
+                if (lockedNow) {
+                    auditLogService.record(
+                            "AUTH_ACCOUNT_LOCKED",
+                            existingUser,
+                            "USER",
+                            existingUser.getId().toString(),
+                            "DENIED",
+                            "Account locked after " + attempts + " failed login attempts"
+                    );
+                }
+            } else {
+                auditLogService.record(
+                        "AUTH_LOGIN_FAILURE",
+                        normalizedEmail,
+                        null,
+                        "USER",
+                        null,
+                        "FAILURE",
+                        "Invalid credentials for unknown account"
+                );
             }
             throw new BadCredentialsException("Invalid email or password");
         }
@@ -143,6 +194,15 @@ public class AuthService {
         Set<String> roleNames = user.getRoles().stream()
                 .map(Role::getName)
                 .collect(Collectors.toSet());
+
+        auditLogService.record(
+                "AUTH_LOGIN_SUCCESS",
+                user,
+                "USER",
+                user.getId().toString(),
+                "SUCCESS",
+                "User authenticated"
+        );
 
         return new AuthenticationResponse(
                 jwtToken,
@@ -175,6 +235,15 @@ public class AuthService {
             }
         }
 
-        refreshTokenService.revokeUserTokens(rawRefreshToken, authenticatedUser);
+        Optional<User> revokedActor = refreshTokenService.revokeUserTokensAndReturnActor(rawRefreshToken, authenticatedUser);
+        User actor = revokedActor.orElse(null);
+        auditLogService.record(
+                "AUTH_LOGOUT",
+                actor,
+                "SESSION",
+                actor != null ? actor.getId().toString() : null,
+                "SUCCESS",
+                actor != null ? "Session tokens revoked on logout" : "Logout completed"
+        );
     }
 }

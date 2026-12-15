@@ -3,6 +3,7 @@ package com.slotwise.auth.service;
 import com.slotwise.auth.dto.AuthenticationResponse;
 import com.slotwise.auth.entity.RefreshToken;
 import com.slotwise.auth.repository.RefreshTokenRepository;
+import com.slotwise.common.audit.AuditLogService;
 import com.slotwise.common.exception.InvalidTokenException;
 import com.slotwise.common.security.JwtService;
 import com.slotwise.common.security.SecurityUser;
@@ -39,6 +40,7 @@ public class RefreshTokenService {
     private final RefreshTokenRepository refreshTokenRepository;
     private final UserRepository userRepository;
     private final JwtService jwtService;
+    private final AuditLogService auditLogService;
 
     @Value("${application.security.jwt.refresh-expiration:604800000}")
     private long refreshExpirationMs;
@@ -78,6 +80,14 @@ public class RefreshTokenService {
             user.setTokenVersion((user.getTokenVersion() != null ? user.getTokenVersion() : 0) + 1);
             userRepository.saveAndFlush(user);
             log.warn("Refresh token reuse detected for userId={} familyId={}", user.getId(), existing.getFamilyId());
+            auditLogService.record(
+                    "AUTH_TOKEN_REUSE_DETECTED",
+                    user,
+                    "REFRESH_TOKEN_FAMILY",
+                    existing.getFamilyId().toString(),
+                    "DENIED",
+                    "Revoked refresh token replayed; token family invalidated"
+            );
             throw new InvalidTokenException("Refresh token has been revoked.");
         }
 
@@ -109,6 +119,15 @@ public class RefreshTokenService {
                 .map(Role::getName)
                 .collect(Collectors.toSet());
 
+        auditLogService.record(
+                "AUTH_TOKEN_REFRESH",
+                user,
+                "REFRESH_TOKEN_FAMILY",
+                existing.getFamilyId().toString(),
+                "SUCCESS",
+                "Refresh token rotated"
+        );
+
         return new AuthenticationResponse(
                 accessToken,
                 user.getId(),
@@ -122,6 +141,11 @@ public class RefreshTokenService {
 
     @Transactional
     public void revokeUserTokens(String rawRefreshToken, User user) {
+        revokeUserTokensAndReturnActor(rawRefreshToken, user);
+    }
+
+    @Transactional
+    public Optional<User> revokeUserTokensAndReturnActor(String rawRefreshToken, User user) {
         ZonedDateTime now = ZonedDateTime.now();
         User targetUser = user;
 
@@ -145,6 +169,7 @@ public class RefreshTokenService {
             targetUser.setTokenVersion((targetUser.getTokenVersion() != null ? targetUser.getTokenVersion() : 0) + 1);
             userRepository.saveAndFlush(targetUser);
         }
+        return Optional.ofNullable(targetUser);
     }
 
     private String generateRawToken() {
