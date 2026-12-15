@@ -48,6 +48,12 @@ public class Resource {
     @Column(name = "booking_increment_minutes", nullable = false)
     private Integer bookingIncrementMinutes = 15;
 
+    @Column(name = "department", length = 100)
+    private String department;
+
+    @Column(name = "allowed_roles", length = 100)
+    private String allowedRoles;
+
     @Column(name = "created_at", insertable = false, updatable = false)
     private ZonedDateTime createdAt;
 

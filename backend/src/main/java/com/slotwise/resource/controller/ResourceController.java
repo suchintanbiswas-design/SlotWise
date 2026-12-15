@@ -3,6 +3,7 @@ package com.slotwise.resource.controller;
 import com.slotwise.resource.dto.ResourceDTO;
 import com.slotwise.resource.service.ResourceService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -21,8 +22,8 @@ public class ResourceController {
     }
 
     @GetMapping("/{id}")
-    public ResourceDTO getResourceById(@PathVariable UUID id) {
-        return resourceService.getResourceById(id);
+    public ResourceDTO getResourceById(@PathVariable UUID id, Authentication authentication) {
+        String userEmail = authentication != null ? authentication.getName() : null;
+        return resourceService.getResourceById(id, userEmail);
     }
 }
-

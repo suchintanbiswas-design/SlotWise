@@ -20,8 +20,8 @@ public class AdminBookingController {
 
     @GetMapping("/pending")
     @PreAuthorize("hasAnyRole('ADMIN', 'FACULTY')")
-    public ResponseEntity<List<BookingResponse>> getPendingBookings() {
-        return ResponseEntity.ok(bookingService.getPendingBookings());
+    public ResponseEntity<List<BookingResponse>> getPendingBookings(Authentication authentication) {
+        return ResponseEntity.ok(bookingService.getPendingBookings(authentication.getName()));
     }
 
     @PostMapping("/{id}/approve")
@@ -40,4 +40,3 @@ public class AdminBookingController {
         return ResponseEntity.ok(bookingService.rejectBooking(id, authentication.getName()));
     }
 }
-

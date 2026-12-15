@@ -7,6 +7,7 @@ import com.slotwise.booking.repository.BookingRepository;
 import com.slotwise.common.exception.InvalidBookingException;
 import com.slotwise.common.exception.ResourceNotFoundException;
 import com.slotwise.common.exception.ResourceUnavailableException;
+import com.slotwise.common.security.BookingPolicyEvaluator;
 import com.slotwise.resource.entity.Resource;
 import com.slotwise.resource.repository.ResourceRepository;
 import com.slotwise.user.entity.User;
@@ -29,6 +30,7 @@ public class BookingService {
     private final BookingRepository bookingRepository;
     private final ResourceRepository resourceRepository;
     private final UserRepository userRepository;
+    private final BookingPolicyEvaluator bookingPolicy;
 
     @Transactional
     public BookingResponse createBooking(BookingRequest request, String userEmail) {
@@ -42,9 +44,7 @@ public class BookingService {
         Resource resource = resourceRepository.findByIdForUpdate(request.resourceId())
                 .orElseThrow(() -> new ResourceNotFoundException("Resource not found with ID: " + request.resourceId()));
 
-        if (!resource.getActive()) {
-            throw new InvalidBookingException("This resource is currently inactive and cannot be booked.");
-        }
+        bookingPolicy.assertCanCreateBooking(user, resource);
 
         Booking booking = new Booking();
         booking.setUser(user);
@@ -52,7 +52,7 @@ public class BookingService {
         booking.setStartsAt(request.startsAt());
         booking.setEndsAt(request.endsAt());
         booking.setPurpose(request.purpose());
-        
+
         // Auto-confirm if no approval is required, otherwise set to REQUESTED
         booking.setStatus(resource.getApprovalRequired() ? "REQUESTED" : "CONFIRMED");
 
@@ -71,7 +71,7 @@ public class BookingService {
     public List<BookingResponse> getUserBookings(String userEmail) {
         User user = userRepository.findByEmail(userEmail)
                 .orElseThrow(() -> new UsernameNotFoundException("User not found."));
-        
+
         return bookingRepository.findByUserId(user.getId()).stream()
                 .map(this::mapToResponse)
                 .collect(Collectors.toList());
@@ -82,18 +82,13 @@ public class BookingService {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found with ID: " + bookingId));
 
-        // Ownership Check: Ensure the authenticated user owns this booking
-        if (!booking.getUser().getEmail().equals(userEmail)) {
-            throw new InvalidBookingException("You do not have permission to modify this booking.");
-        }
+        User user = userRepository.findByEmail(userEmail)
+                .orElseThrow(() -> new UsernameNotFoundException("User not found."));
 
-        // State Machine Check: Only REQUESTED or CONFIRMED bookings can be cancelled
-        if ("CANCELLED".equals(booking.getStatus()) || "COMPLETED".equals(booking.getStatus())) {
-            throw new InvalidBookingException("This booking cannot be cancelled in its current state.");
-        }
+        bookingPolicy.assertCanCancelBooking(user, booking);
 
         booking.setStatus("CANCELLED");
-        // No need for saveAndFlush here since a status update to CANCELLED 
+        // No need for saveAndFlush here since a status update to CANCELLED
         // will safely drop it from the PostgreSQL exclusion constraint view.
         return mapToResponse(booking);
     }
@@ -105,11 +100,22 @@ public class BookingService {
                 .collect(Collectors.toList());
     }
 
+    @Transactional(readOnly = true)
+    public List<BookingResponse> getPendingBookings(String adminEmail) {
+        User currentUser = userRepository.findByEmail(adminEmail)
+                .orElseThrow(() -> new UsernameNotFoundException("User not found."));
+
+        return bookingRepository.findByStatusOrderByStartsAtAsc("REQUESTED").stream()
+                .filter(booking -> bookingPolicy.canManageBooking(currentUser, booking))
+                .map(this::mapToResponse)
+                .collect(Collectors.toList());
+    }
+
     @Transactional
     public BookingResponse approveBooking(UUID bookingId, String adminEmail) {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found with ID: " + bookingId));
-        
+
         User admin = userRepository.findByEmail(adminEmail)
                 .orElseThrow(() -> new UsernameNotFoundException("Admin user not found."));
 
@@ -117,10 +123,12 @@ public class BookingService {
             throw new InvalidBookingException("Only REQUESTED bookings can be approved.");
         }
 
+        bookingPolicy.assertCanManageBooking(admin, booking);
+
         booking.setStatus("CONFIRMED");
         booking.setApprovedBy(admin);
         booking.setDecidedAt(java.time.ZonedDateTime.now());
-        
+
         // No saveAndFlush needed for double-booking here; REQUESTED already holds the GiST slot.
         return mapToResponse(bookingRepository.save(booking));
     }
@@ -129,7 +137,7 @@ public class BookingService {
     public BookingResponse rejectBooking(UUID bookingId, String adminEmail) {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found with ID: " + bookingId));
-        
+
         User admin = userRepository.findByEmail(adminEmail)
                 .orElseThrow(() -> new UsernameNotFoundException("Admin user not found."));
 
@@ -137,10 +145,12 @@ public class BookingService {
             throw new InvalidBookingException("Only REQUESTED bookings can be rejected.");
         }
 
+        bookingPolicy.assertCanManageBooking(admin, booking);
+
         booking.setStatus("REJECTED");
         booking.setApprovedBy(admin);
         booking.setDecidedAt(java.time.ZonedDateTime.now());
-        
+
         // Rejecting releases the slot, allowing others to book it.
         return mapToResponse(bookingRepository.save(booking));
     }
